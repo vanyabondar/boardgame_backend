@@ -9,168 +9,72 @@ from urllib.parse import urljoin
 
 from playwright.sync_api import sync_playwright
 
-START_URL = "https://www.spiele-offensive.de/Kat/Sonderangebote.html"
 OUT = Path("output")
 OUT.mkdir(exist_ok=True)
+BASE = "https://www.spiele-offensive.de"
+PAGE_URL = (
+    BASE + "/index.php?cmd=kategorieseite&suchwort=%20&anz=100&order=3&ls=3"
+    "&sse={sse}&vf=0&verf=0&pf=0&sonder=1&kat=1&bn=%20&hr=1"
+)
 
 
 def clean(s: str | None) -> str:
     return re.sub(r"\s+", " ", s or "").strip()
 
 
-def num(s: str | None):
-    if not s:
-        return None
-    s = s.replace(".", "").replace(",", ".")
-    try:
-        return float(s)
-    except ValueError:
-        return None
-
-
 def accept_cookies(page):
-    for pattern in [r"Alle akzeptieren", r"Akzeptieren", r"Zustimmen", r"Einverstanden", r"Accept all"]:
+    for label in ["Alle akzeptieren", "Akzeptieren", "Zustimmen", "Einverstanden", "Accept all"]:
         try:
-            loc = page.get_by_role("button", name=re.compile(pattern, re.I))
+            loc = page.get_by_role("button", name=re.compile(label, re.I))
             if loc.count() and loc.first.is_visible():
                 loc.first.click(timeout=3000)
-                page.wait_for_timeout(800)
+                page.wait_for_timeout(700)
                 return
         except Exception:
             pass
 
 
-def get_expected_count(page):
+def expected_count(page) -> int | None:
     text = clean(page.locator("body").inner_text())
-    for pat in [r"(\d[\d.]*)\s+Artikel\s+gefunden", r"(\d[\d.]*)\s+Artikel"]:
-        m = re.search(pat, text, re.I)
-        if m:
-            return int(m.group(1).replace(".", ""))
-    return None
+    m = re.search(r"(\d[\d.]*)\s+Artikel\s+gefunden", text, re.I)
+    return int(m.group(1).replace(".", "")) if m else None
 
 
-def choose_100(page):
-    # Directly use the site's own 100-items link if present.
-    candidates = page.locator("a,button,option,input")
-    for i in range(min(candidates.count(), 1500)):
-        node = candidates.nth(i)
-        try:
-            txt = clean(node.inner_text()) if node.evaluate("e => e.tagName !== 'INPUT'") else clean(node.get_attribute("value"))
-            if txt != "100":
-                continue
-            around = clean(node.evaluate("e => e.parentElement ? e.parentElement.innerText : ''"))
-            if not re.search(r"Artikel|Seite|anzeigen", around, re.I):
-                continue
-            tag = node.evaluate("e => e.tagName")
-            if tag == "OPTION":
-                node.locator("xpath=..").select_option("100")
-            else:
-                node.click(timeout=5000)
-            page.wait_for_load_state("domcontentloaded")
-            page.wait_for_timeout(1200)
-            return True
-        except Exception:
-            continue
-    return False
-
-
-def extract(page):
-    return page.evaluate(r"""
-    () => {
-      const clean = s => (s || '').replace(/\s+/g, ' ').trim();
-      const money = /(?:^|\s)(\d{1,5}(?:[.,]\d{2}))\s*€/g;
-      const pctRe = /(?:-|−)\s*(\d{1,3}(?:[.,]\d+)?)\s*%|(\d{1,3}(?:[.,]\d+)?)\s*%\s*(?:Rabatt|günstiger)/i;
-      const links = [...document.querySelectorAll('a[href*="/Spiel/"]')];
-      const rows = [];
-      const seen = new Set();
-
-      for (const a of links) {
-        const url = new URL(a.getAttribute('href'), location.href).href.split('#')[0];
-        if (seen.has(url)) continue;
-
-        let box = a;
-        let selected = null;
-        for (let depth = 0; depth < 10 && box; depth++, box = box.parentElement) {
-          const t = clean(box.innerText);
-          if (t.length >= 20 && t.length <= 2500 && /€/.test(t)) {
-            selected = box;
-            if (/\d+\s*%|statt|UVP|nur/i.test(t)) break;
-          }
-        }
-        if (!selected) continue;
-        const text = clean(selected.innerText);
-
-        const nameCandidates = [
-          clean(a.getAttribute('title')),
-          clean(a.innerText),
-          clean(selected.querySelector('h1,h2,h3,h4,h5,strong,b')?.innerText),
-          clean(selected.querySelector('img')?.getAttribute('alt')),
-        ].filter(x => x && x.length >= 2 && x.length <= 300);
-        if (!nameCandidates.length) continue;
-        let name = nameCandidates.sort((x,y) => y.length - x.length)[0];
-
-        const prices = [...text.matchAll(money)].map(m => ({raw:m[0], value:m[1], index:m.index}));
-        if (!prices.length) continue;
-
-        let sale = null;
-        const saleMatch = text.match(/(?:nur|jetzt|Aktionspreis|Sonderpreis)\s*:?[\s]*([0-9.]+,[0-9]{2})\s*€/i);
-        if (saleMatch) sale = saleMatch[1];
-        if (!sale) sale = prices[prices.length - 1].value;
-
-        let old = null;
-        const oldMatch = text.match(/(?:statt|UVP|bisher)\s*:?[\s]*([0-9.]+,[0-9]{2})\s*€/i);
-        if (oldMatch) old = oldMatch[1];
-        if (!old && prices.length >= 2) old = prices[0].value;
-
-        const pm = text.match(pctRe);
-        const discount = pm ? (pm[1] || pm[2]) : null;
-
-        seen.add(url);
-        rows.push({name, url, sale_price:sale, old_price:old, discount, text});
-      }
-      return rows;
-    }
+def parse_page(page, page_no: int):
+    raw = page.evaluate(r"""
+    () => [...document.querySelectorAll('li.ala')].map(li => {
+      const a = li.querySelector('a[href*="/Spiel/"]');
+      if (!a) return null;
+      const font = a.querySelector('font');
+      return {
+        name: (font?.innerText || a.getAttribute('title') || '').replace(/\s+/g, ' ').trim(),
+        href: a.getAttribute('href'),
+        text: (li.innerText || '').replace(/\s+/g, ' ').trim(),
+        onclick: a.getAttribute('onclick') || ''
+      };
+    }).filter(Boolean)
     """)
-
-
-def next_page(page, page_no):
-    # Follow a numbered pagination link in the same browser context.
-    target = page_no + 1
-    selectors = [
-        page.get_by_role("link", name=re.compile(rf"^\s*{target}\s*$")),
-        page.locator(f'a[href*="sse={target-1}"]'),
-        page.locator(f'a[href*="seite={target}"]'),
-    ]
-    for loc in selectors:
-        try:
-            if loc.count():
-                node = loc.first
-                href = node.get_attribute("href")
-                if href:
-                    page.goto(urljoin(page.url, href), wait_until="domcontentloaded", timeout=60000)
-                else:
-                    node.click(timeout=5000)
-                    page.wait_for_load_state("domcontentloaded")
-                page.wait_for_timeout(1200)
-                return True
-        except Exception:
-            pass
-
-    for label in [r"nächste", r"weiter", r"next", r">>", r">"]:
-        try:
-            loc = page.get_by_role("link", name=re.compile(label, re.I))
-            if loc.count():
-                href = loc.first.get_attribute("href")
-                if href:
-                    page.goto(urljoin(page.url, href), wait_until="domcontentloaded", timeout=60000)
-                else:
-                    loc.first.click(timeout=5000)
-                    page.wait_for_load_state("domcontentloaded")
-                page.wait_for_timeout(1200)
-                return True
-        except Exception:
-            pass
-    return False
+    rows = []
+    for item in raw:
+        name = clean(item["name"])
+        if not name:
+            m = re.search(r"`([^`]+)`", item["onclick"])
+            name = clean(m.group(1)) if m else ""
+        text = clean(item["text"])
+        pm = re.search(r"\bnur\s+(?:(\d{1,5})\s*,\s*(\d{2})|(\d{1,5}))\s*€", text, re.I)
+        if not pm:
+            raise RuntimeError(f"Price not found: {name}: {text}")
+        price = float(f"{pm.group(1)}.{pm.group(2)}") if pm.group(1) else float(pm.group(3))
+        dm = re.search(r"(?:^|\s)[-−]\s*(\d{1,3}(?:[.,]\d+)?)\s*%", text)
+        discount = float(dm.group(1).replace(",", ".")) if dm else None
+        rows.append({
+            "name": name,
+            "url": urljoin(BASE, item["href"]).split("#")[0],
+            "sale_price": price,
+            "discount": discount,
+            "source_page": page_no,
+        })
+    return rows
 
 
 def main():
@@ -182,68 +86,48 @@ def main():
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126 Safari/537.36",
         )
         page = context.new_page()
-        page.goto(START_URL, wait_until="domcontentloaded", timeout=60000)
-        accept_cookies(page)
-        choose_100(page)
-
-        expected = get_expected_count(page)
-        print("Expected:", expected)
         all_rows = {}
-        page_no = 1
-        visited_urls = set()
+        expected = None
 
-        while page_no <= 20:
-            if page.url in visited_urls:
-                print("Repeated page URL, stopping:", page.url)
-                break
-            visited_urls.add(page.url)
-            page.screenshot(path=str(OUT / f"page_{page_no}.png"), full_page=True)
-            (OUT / f"page_{page_no}.html").write_text(page.content(), encoding="utf-8")
-
-            rows = extract(page)
-            before = len(all_rows)
+        for sse in range(20):
+            page.goto(PAGE_URL.format(sse=sse), wait_until="domcontentloaded", timeout=60000)
+            if sse == 0:
+                accept_cookies(page)
+                page.reload(wait_until="domcontentloaded")
+                expected = expected_count(page)
+                print("Expected:", expected)
+            rows = parse_page(page, sse + 1)
+            print(f"Page {sse+1}: cards={len(rows)} url={page.url}")
+            page.screenshot(path=str(OUT / f"page_{sse+1}.png"), full_page=True)
+            (OUT / f"page_{sse+1}.html").write_text(page.content(), encoding="utf-8")
             for row in rows:
-                sale = num(row.get("sale_price"))
-                old = num(row.get("old_price"))
-                discount = num(row.get("discount"))
-                if discount is None and sale is not None and old and old > sale:
-                    discount = round((1 - sale / old) * 100, 1)
-                all_rows[row["url"]] = {
-                    "name": clean(row.get("name")),
-                    "url": row["url"],
-                    "sale_price": sale,
-                    "old_price": old,
-                    "discount": discount,
-                    "source_page": page_no,
-                }
-            print(f"Page {page_no}: extracted {len(rows)}, added {len(all_rows)-before}, total {len(all_rows)}, url={page.url}")
-
-            if expected and len(all_rows) >= expected:
+                if row["url"] in all_rows:
+                    raise RuntimeError(f"Duplicate URL in stable order: {row['url']}")
+                all_rows[row["url"]] = row
+            if expected is not None and len(all_rows) >= expected:
                 break
-            if not next_page(page, page_no):
-                print("No next-page link found")
+            if not rows:
                 break
-            page_no += 1
 
         context.storage_state(path=str(OUT / "storage_state.json"))
         browser.close()
 
-    rows = sorted(all_rows.values(), key=lambda x: (x["source_page"], x["name"].casefold()))
-    (OUT / "offers.json").write_text(json.dumps({"expected": expected, "count": len(rows), "rows": rows}, ensure_ascii=False, indent=2), encoding="utf-8")
+    rows = list(all_rows.values())
+    result = {"expected": expected, "count": len(rows), "rows": rows}
+    (OUT / "offers.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     with (OUT / "offers.csv").open("w", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f, delimiter=";")
-        w.writerow(["Назва", "Посилання", "Ціна зі знижкою, €", "Початкова ціна, €", "Знижка, %", "Сторінка"])
+        w.writerow(["Назва", "Посилання", "Ціна зі знижкою, €", "Знижка, %", "Сторінка"])
         for r in rows:
             w.writerow([
-                r["name"], r["url"],
-                "" if r["sale_price"] is None else str(r["sale_price"]).replace(".", ","),
-                "" if r["old_price"] is None else str(r["old_price"]).replace(".", ","),
+                r["name"], r["url"], str(r["sale_price"]).replace(".", ","),
                 "" if r["discount"] is None else str(r["discount"]).replace(".", ","),
                 r["source_page"],
             ])
 
-    print(f"FINAL expected={expected} collected={len(rows)}")
-    if expected and len(rows) < expected:
+    missing_discount = sum(r["discount"] is None for r in rows)
+    print(f"FINAL expected={expected} collected={len(rows)} missing_discount={missing_discount}")
+    if expected is None or len(rows) != expected:
         sys.exit(4)
 
 
